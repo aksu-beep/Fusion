@@ -1,0 +1,110 @@
+import time
+import numpy as np
+import pyvista as pv
+
+# ==============================================================================
+# 1. TEMEL BOYUTLAR VE YARIÇAP AYARLARI
+# ==============================================================================
+R = 0.50
+r1, r2 = 0.10, 0.05
+rP1, rP2 = 0.16, 0.095
+#bunlar poloidal mıknatısların plazmaya uzaklığı ile ilgili yani geniş poloidale oranları aslında
+
+def lerp(a, b, alpha):
+  return a + alpha * (b - a)
+#geçişi yumuşatmak için gereken formül linear interpolation (lerp) fonksiyonu, iki değer arasında belirli bir oranda geçiş yapmayı sağlar.
+
+def smoothstep(t):
+  t = np.clip(t, 0.0, 1.0)
+  return t * t * (3.0 - 2.0 * t)
+
+def transform_matrix(rx_deg, ry_deg, rz_deg, tx, ty, tz):
+  """Nesneyi sıfırdan yaratmadan sadece yerini ve açısını güncelleyen 4x4 matris."""
+  m = pv.Transform()
+  m.rotate_y(ry_deg)
+  m.rotate_z(rz_deg)
+  m.translate((tx, ty, tz))
+  return m.matrix
+
+
+# ==============================================================================
+# 2. SAHNEYİ VE MIKNATIS NESNELERİNİ SADECE 1 KEZ OLUŞTUR
+# ==============================================================================
+plotter = pv.Plotter(title="Asama 2: Optimize Edilmis Canli Miknatis Sistemi")
+plotter.add_axes()
+
+# Plazma noktaları (1 kez oluşturulur, sonra sadece koordinatları güncellenir)
+n = 2500
+p = np.random.uniform(0, 2 * np.pi, n)
+t = np.random.uniform(0, 2 * np.pi, n)
+r = np.sqrt(np.random.uniform(0, 1, n))
+
+plazma_cloud = pv.PolyData(np.zeros((n, 3)))
+plotter.add_mesh(
+    plazma_cloud, color="#00f2ff", point_size=4, render_points_as_spheres=True
+)
+
+# Tüm mıknatıs aktörlerini saklayacağımız liste (Hep sahnede kalacaklar)
+pactor = []
+sablon_pol = pv.Cube(
+    center=(0, 0, 0), x_length=0.08, y_length=0.15, z_length=0.012
+)
+for ti in range(16):
+  pa = 2 * np.pi * ti / 16
+  for pi in range(12):
+    ta = 2 * np.pi * pi / 12
+    aktif = pi % 2 == 0
+    renk = "#ff4d4d" if aktif else "#3399ff"
+    actor = plotter.add_mesh(sablon_pol, color=renk, opacity=1.0 if aktif else 0.35)
+    pactor.append((actor, pa, ta, aktif))
+
+bilgi_actor = plotter.add_text(
+    "Baslatiliyor...", position="upper_left", font_size=11, color="white"
+)
+
+plotter.show(interactive_update=True)
+
+# ==============================================================================
+# 3. ANİMASYON DÖNGÜSÜ (SİLME YOK, SADECE MATRİS GÜNCELLEMESİ VAR)
+# ==============================================================================
+for kare in range(160):
+  if kare < 30:
+    ham_ilerleme = 0.0
+    durum = "1. KONUM (Hizlanma Asamasi)"
+  elif kare < 130:
+    ham_ilerleme = (kare - 30) / 100.0
+    durum = "GECIS YAPILIYOR (Mekanik Sikistirma)"
+  else:
+    ham_ilerleme = 1.0
+    durum = "2. KONUM (Fuzyon Rejimi)"
+
+  alpha = smoothstep(ham_ilerleme)
+  akim_orani = lerp(1.0, 0.55, alpha)
+  yeni_opaklik = 0.35 + 0.55 * akim_orani
+
+  # 1. Plazma noktalarının koordinatlarını yerinde güncelle
+  r_anlik = lerp(r1, r2, alpha) * r
+  plazma_cloud.points[:, 0] = (R + r_anlik * np.cos(t)) * np.cos(
+      p
+  )
+  plazma_cloud.points[:, 1] = (R + r_anlik * np.cos(t)) * np.sin(
+      p
+  )
+  plazma_cloud.points[:, 2] = r_anlik * np.sin(t)
+
+  # 2. Poloidal mıknatısların sadece matrisini ve opaklığını güncelle
+  for actor, pa, ta, aktif in pactor:
+    r_pol = lerp(rP1, rP2, alpha) if aktif else rP1
+    px = (R + r_pol * np.cos(ta)) * np.cos(pa)
+    py = (R + r_pol * np.cos(ta)) * np.sin(pa)
+    pz = r_pol * np.sin(ta)
+
+    actor.user_matrix = transform_matrix(
+        0, np.degrees(-ta + np.pi / 2), np.degrees(pa), px, py, pz
+    )
+    actor.prop.opacity = yeni_opaklik
+
+  plotter.update()
+  time.sleep(0.02)
+
+plotter.show()
