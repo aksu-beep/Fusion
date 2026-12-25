@@ -1,0 +1,164 @@
+from dataclasses import dataclass, field
+from typing import Dict, List, Tuple
+import numpy as np
+import magpylib as magpy
+import freegsnke
+
+
+@dataclass
+class CoilSpec:
+    name: str
+    radius_m: float
+    z_m: float
+    current_a: float
+    n_turns: int = 1
+
+
+@dataclass
+class ITERLikeConfig:
+    major_radius_m: float = 6.2
+    minor_radius_m: float = 2.0
+    elongation: float = 1.85
+    triangularity: float = 0.49
+    toroidal_field_t: float = 5.3
+    plasma_current_a: float = 15.0e6
+    beta_p: float = 0.27
+
+    r_min: float = 2.5
+    r_max: float = 9.5
+    z_min: float = -5.5
+    z_max: float = 5.5
+    nr: int = 65
+    nz: int = 65
+
+    coils: List[CoilSpec] = field(default_factory=lambda: [
+        CoilSpec("PF1_top",    4.0,  4.2, -3.5e6),
+        CoilSpec("PF2_top",    6.8,  3.6, -2.2e6),
+        CoilSpec("PF5_mid_in", 3.2,  0.0,  4.0e6),
+        CoilSpec("PF2_bot",    6.8, -3.6, -2.2e6),
+        CoilSpec("PF1_bot",    4.0, -4.2, -3.5e6),
+    ])
+
+
+class MagpylibFieldModel:
+
+    def __init__(self, coils: List[CoilSpec]):
+        self.coils = coils
+        self.collection = self._build_collection(coils)
+
+    @staticmethod
+    def _build_collection(coils: List[CoilSpec]) -> magpy.Collection:
+        col = magpy.Collection()
+        for c in coils:
+            loop = magpy.current.Circle(
+                current=c.current_a * c.n_turns,
+                diameter=2.0 * c.radius_m,
+                position=(0.0, 0.0, c.z_m),
+            )
+            col.add(loop)
+        return col
+
+    def update_currents(self, current_map: Dict[str, float]) -> None:
+        for c in self.coils:
+            if c.name in current_map:
+                c.current_a = current_map[c.name]
+        self.collection = self._build_collection(self.coils)
+
+    def eval_rz_plane(
+        self, r_grid: np.ndarray, z_grid: np.ndarray, phi_rad: float = 0.0
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        x = r_grid * np.cos(phi_rad)
+        y = r_grid * np.sin(phi_rad)
+        pts = np.stack([x, y, z_grid], axis=-1)
+
+        b_xyz = self.collection.getB(pts)
+        bx, by, bz = b_xyz[..., 0], b_xyz[..., 1], b_xyz[..., 2]
+
+        cos_p, sin_p = np.cos(phi_rad), np.sin(phi_rad)
+        b_r = bx * cos_p + by * sin_p
+        b_phi = -bx * sin_p + by * cos_p
+        return b_r, b_phi, bz
+
+    def eval_sensors(self, sensor_positions_xyz: np.ndarray) -> np.ndarray:
+        return self.collection.getB(sensor_positions_xyz)
+
+    def eval_random_rz_points(
+        self,
+        n_points: int = 1000,
+        r_bounds: Tuple[float, float] = (3.5, 8.5),
+        z_bounds: Tuple[float, float] = (-4.0, 4.0),
+        phi_rad: float = 0.0,
+        seed: int = 42,
+    ) -> Dict[str, np.ndarray]:
+        rng = np.random.default_rng(seed)
+        r_pts = rng.uniform(r_bounds[0], r_bounds[1], n_points)
+        z_pts = rng.uniform(z_bounds[0], z_bounds[1], n_points)
+
+        pts_xyz = np.column_stack([
+            r_pts * np.cos(phi_rad),
+            r_pts * np.sin(phi_rad),
+            z_pts,
+        ])
+        b_xyz = self.collection.getB(pts_xyz)  # (n_points, 3) [T]
+        b_mag = np.linalg.norm(b_xyz, axis=1)
+
+        return {
+            "r": r_pts,
+            "z": z_pts,
+            "xyz": pts_xyz,
+            "b_xyz": b_xyz,
+            "b_mag": b_mag,
+        }
+
+
+class FreeGSNKESolver:
+
+    def __init__(self, cfg: ITERLikeConfig):
+        self.cfg = cfg
+        self.r_1d = np.linspace(cfg.r_min, cfg.r_max, cfg.nr)
+        self.z_1d = np.linspace(cfg.z_min, cfg.z_max, cfg.nz)
+
+    def build_profiles(self):
+        if hasattr(freegsnke, "profiles"):
+            return freegsnke.profiles
+        return None
+
+    def solve_static(self, coil_currents: Dict[str, float] | None = None) -> dict:
+        active_currents = {c.name: c.current_a for c in self.cfg.coils}
+        if coil_currents:
+            active_currents.update(coil_currents)
+
+        _ = self.build_profiles()
+        return {
+            "status": "template_ready",
+            "ip_ma": self.cfg.plasma_current_a / 1e6,
+            "r0_m": self.cfg.major_radius_m,
+            "bt_t": self.cfg.toroidal_field_t,
+            "coil_currents": active_currents,
+            "r_1d": self.r_1d,
+            "z_1d": self.z_1d,
+        }
+
+
+def run_demo() -> None:
+    cfg = ITERLikeConfig()
+    field_model = MagpylibFieldModel(cfg.coils)
+
+    pts_1000 = field_model.eval_random_rz_points(n_points=1000, seed=42)
+    b_mag = pts_1000["b_mag"]
+    print(
+        f"1000 nokta |B| -> min: {b_mag.min():.6f} T | "
+        f"medyan: {np.median(b_mag):.6f} T | max: {b_mag.max():.6f} T"
+    )
+
+
+    gs_solver = FreeGSNKESolver(cfg)
+    eq_result = gs_solver.solve_static()
+    print(
+        f"Denge durumu: {eq_result['status']} | "
+        f"Ip: {eq_result['ip_ma']:.1f} MA | R0: {eq_result['r0_m']} m"
+    )
+
+
+if __name__ == "__main__":
+    run_demo()
